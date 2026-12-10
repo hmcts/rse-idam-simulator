@@ -45,6 +45,9 @@ public class SimulatorService {
     private String sessionSecret;
 
     private final Set<String> endedSessions = ConcurrentHashMap.newKeySet();
+    // Every code not yet exchanged for a token. The user holds only the latest, so two logins by one user at once,
+    // as tests that share a user make, would otherwise lose the first's code to the second.
+    private final Map<String, IssuedCode> issuedCodes = new ConcurrentHashMap<>();
 
     // When each user last logged out; their sessions started before then are no longer honoured.
     private final Map<String, Long> loggedOutAt = new ConcurrentHashMap<>();
@@ -64,7 +67,9 @@ public class SimulatorService {
 
     public String generateIdTokenFromCode(String code, String serviceId, String grantType) {
         SimObject user = checkUserInMemoryNotEmptyByCode(code);
-        return generateIdToken(user.getEmail(), serviceId, grantType, user.getMostRecentNonce());
+        IssuedCode issued = issuedCodes.get(code);
+        String nonce = issued == null ? user.getMostRecentNonce() : issued.nonce();
+        return generateIdToken(user.getEmail(), serviceId, grantType, nonce);
     }
 
     public String generateIdToken(String username, String serviceId, String grantType, String nonce) {
@@ -127,9 +132,13 @@ public class SimulatorService {
 
     public synchronized void invalidateAuthCode(String code) {
         SimObject user = checkUserInMemoryNotEmptyByCode(code);
-        user.setMostRecentCode(null);
-        user.setMostRecentNonce(null);
-        userService.putSimObject(user.getId(), user);
+        issuedCodes.remove(code);
+        // A later login's code and nonce are the user's latest, and are that login's to use.
+        if (code.equalsIgnoreCase(user.getMostRecentCode())) {
+            user.setMostRecentCode(null);
+            user.setMostRecentNonce(null);
+            userService.putSimObject(user.getId(), user);
+        }
     }
 
     public Optional<SimObject> checkUserInMemoryNotEmptyByUserName(String username) {
@@ -157,7 +166,10 @@ public class SimulatorService {
     }
 
     public SimObject checkUserInMemoryNotEmptyByCode(String code) {
-        Optional<SimObject> userInMemory = userService.getByCode(code);
+        IssuedCode issued = issuedCodes.get(code);
+        Optional<SimObject> userInMemory = issued == null
+            ? userService.getByCode(code)
+            : Optional.ofNullable(userService.getByUserId(issued.userId()));
         if (userInMemory.isEmpty()) {
             LOG.warn("No User for this code {}", code);
             throw new ResponseStatusException(
@@ -179,6 +191,7 @@ public class SimulatorService {
         SimObject user = userInMemory.get();
         user.setMostRecentNonce(nonce);
         userService.putSimObject(user.getId(), user);
+        issuedCodes.put(mostRecentCode, new IssuedCode(user.getId(), nonce));
         return mostRecentCode;
     }
 
@@ -217,7 +230,11 @@ public class SimulatorService {
         SimObject user = userInMemory.get();
         user.setMostRecentCode(newCode);
         userService.putSimObject(user.getId(), user);
+        issuedCodes.put(newCode, new IssuedCode(user.getId(), null));
         return newCode;
+    }
+
+    private record IssuedCode(String userId, String nonce) {
     }
 
     public String getNewAuthCode() {
